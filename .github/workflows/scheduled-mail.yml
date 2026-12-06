@@ -1,4 +1,5 @@
-# 자동 발송 트리거: 5분마다 배포 서버의 /api/cron/tick 을 호출한다.
+# 자동 발송 예비 트리거: 5분마다 배포 서버의 /api/cron/tick 을 호출한다(GitHub 사정으로 실제로는 하루 몇 번만 실행됨).
+# 정시 발송은 vercel.json 의 Vercel Cron(매일 07시대 KST)이 담당하고, 이 워크플로는 그 호출이 실패했을 때를 대비한다.
 # 실제 발송 여부(요일·시간)는 웹 화면의 "자동 발송" 설정에 따라 서버가 판단한다.
 # 필요한 저장소 Secret: CRON_SECRET (Vercel 환경변수 CRON_SECRET과 같은 값)
 name: scheduled-mail

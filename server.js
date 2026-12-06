@@ -317,7 +317,7 @@ async function saveRecipients(recipients) {
 }
 
 // --- 자동 발송 일정 ---
-// 서버리스 환경에는 상주 타이머가 없으므로, 외부 스케줄러(Upstash QStash, 예비로 GitHub Actions)가 /api/cron/tick 을
+// 서버리스 환경에는 상주 타이머가 없으므로, 외부 스케줄러(Vercel Cron, 예비로 GitHub Actions)가 /api/cron/tick 을
 // 주기적으로 호출하면 "가장 최근 예정 시각이 지났고 아직 발송하지 않았는지"를 확인해 발송한다.
 // 호출이 늦어도 SCHEDULE_GRACE_MS 안이면 발송하고, 같은 회차는 잠금 키로 한 번만 발송한다.
 // GitHub Actions 예약 실행은 몇 시간씩 밀리기도 하므로, 그 주 발송이 빠지지 않도록 12시간까지 기다린다.
@@ -436,10 +436,11 @@ async function scheduleStatus() {
   };
 }
 
-async function runScheduledSend(now = Date.now()) {
+// leadMs: 예정 시각보다 이 시간만큼 먼저 호출돼도 그 회차를 발송한다(Vercel Cron 무료 플랜은 지정한 시의 0~59분 사이에 실행됨).
+async function runScheduledSend(now = Date.now(), leadMs = 0) {
   const schedule = await readSchedule();
   if (!schedule.enabled) return { status: 'disabled' };
-  const occurrence = latestOccurrence(schedule, now);
+  const occurrence = latestOccurrence(schedule, now + leadMs);
   // 설정을 저장하기 전에 이미 지난 회차는 소급해서 발송하지 않는다.
   if (occurrence < schedule.updatedAt) return { status: 'waiting', nextRunAt: formatKst(nextOccurrence(schedule, now)) };
   if (now - occurrence > SCHEDULE_GRACE_MS) return { status: 'waiting', nextRunAt: formatKst(nextOccurrence(schedule, now)) };
@@ -1237,7 +1238,9 @@ async function handler(req, res) {
     if (!process.env.CRON_SECRET) { sendJson(res, 503, { error: 'CRON_SECRET 환경변수가 설정되지 않았습니다.' }); return; }
     if (!isCronAuthorized(req)) { sendJson(res, 401, { error: '인증에 실패했습니다.' }); return; }
     try {
-      sendJson(res, 200, await runScheduledSend());
+      // Vercel Cron(vercel.json)은 매일 07시(KST)대에 ?lead=60 으로 호출한다. 최대 60분까지만 앞당길 수 있다.
+      const leadMinutes = Math.min(Math.max(Number(requestUrl.searchParams.get('lead')) || 0, 0), 60);
+      sendJson(res, 200, await runScheduledSend(Date.now(), leadMinutes * 60 * 1000));
     } catch (error) {
       sendJson(res, 500, { error: error.message });
     }
