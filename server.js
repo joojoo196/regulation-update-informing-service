@@ -1010,6 +1010,19 @@ async function getReasonDetail(target, identifiers, title = '') {
   } catch { return { keywords: [], summary: '' }; }
 }
 
+// 계획·평가서 공고처럼 "개정이유" 항목이 없는 행정예고는 공고 취지 문장("…공고합니다")과
+// 본문 첫 항목("1. 계획의 개요" 등)을 대신 사용한다.
+function extractNoticeOutline(text) {
+  const announced = text.search(/공고\s*제\s*\d{4}\s*-\s*\d+\s*호/);
+  if (announced === -1) return '';
+  const body = text.slice(announced);
+  const purpose = (body.match(/「[^]{0,500}?(?:공고|예고|알려)\s*(?:합니다|드립니다)\s*\.?/) || [''])[0];
+  const firstSection = (body.match(/\s1\s*\.\s*([^]{0,1200}?)\s2\s*\.\s/) || ['', ''])[1];
+  const tidy = (value) => value.replace(/\s+([,.)」』’])/g, '$1').replace(/([(「『‘])\s+/g, '$1').replace(/(\d)\s+(조|호|항|년|월|일|차)/g, '$1$2').replace(/제\s+(\d)/g, '제$1').trim();
+  const section = firstSection ? `1. ${tidy(firstSection).replace(/\s+([가-하]\.\s)/g, '\n$1')}` : '';
+  return [tidy(purpose), section].filter(Boolean).join('\n');
+}
+
 // 입법예고·행정예고는 국가법령정보 API 대상이 아니라, 공고 상세 페이지를 직접 읽어
 // "개정이유" ~ "주요내용" 구간 텍스트를 요약·키워드 추출에 사용한다.
 async function getNoticeDetail(url, title = '') {
@@ -1017,7 +1030,10 @@ async function getNoticeDetail(url, title = '') {
     const html = await requestHtml(url);
     const text = decodeHtml(html);
     const start = text.search(/\d\s*\.\s*(개정\s*이유|제정\s*이유|제안\s*이유|개정\s*취지)/);
-    if (start === -1) return { keywords: [], summary: '' };
+    if (start === -1) {
+      const outline = extractNoticeOutline(text);
+      return { keywords: extractReasonKeywords(outline, title), summary: outline };
+    }
     const rest = text.slice(start);
     const end = rest.search(/\d\s*\.\s*(의견제출|시행일|부칙|문의처|담당자)/);
     const section = (end === -1 ? rest : rest.slice(0, end)).replace(/^\d\s*\.\s*(개정|제정|제안)\s*(이유|취지)\s*/, '');
@@ -1122,6 +1138,38 @@ function escapeMailHtml(value) {
   return String(value || '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
 }
 
+// 메일 본문은 웹 화면의 변경사항 카드(배지·메타정보·제목·키워드·원문 링크 버튼)와 같은 모양으로 만든다.
+// 메일 앱은 flex·외부 CSS를 지원하지 않으므로 표(table)와 인라인 스타일만 사용한다.
+const MAIL_FONT = "'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',Arial,sans-serif";
+
+const MAIL_BUTTON_STYLE = 'display:inline-block;color:#003874;border:1px solid #003874;border-radius:6px;padding:7px 12px;font-size:13px;font-weight:600;text-decoration:none;white-space:nowrap;margin:6px 0 0 4px';
+
+function mailButton(href, label) {
+  return `<a href="${escapeMailHtml(href)}" target="_blank" style="${MAIL_BUTTON_STYLE}">${label}</a>`;
+}
+
+// 제개정 이유는 링크 없이 메일 안에서 펼치고 접도록 <details>를 쓴다(메일에서는 자바스크립트가 동작하지 않음).
+// <summary> 안의 링크 버튼은 누르면 링크로 이동하고, "제개정 이유" 버튼을 누를 때만 아래 내용이 열리고 닫힌다.
+// <details>를 지원하지 않는 메일 앱(Gmail·Outlook 등)에서는 내용이 처음부터 펼쳐진 채로 보인다.
+const MAIL_HEAD_STYLE = '<style>summary.mail-reason{list-style:none;cursor:default}summary.mail-reason::-webkit-details-marker{display:none}summary.mail-reason::marker{content:""}.mail-reason-toggle{cursor:pointer}details[open] .mail-arrow-down{display:none!important}details[open] .mail-arrow-up{display:inline!important}</style>';
+
+function mailActionRow(item) {
+  const comparison = ['revisedLaw', 'revisedNotice'].includes(item.group) && item.comparisonUrl ? mailButton(item.comparisonUrl, '신구법 비교 ↗') : '';
+  const reason = String(item.summary || '').trim();
+  if (!reason) return `<div style="text-align:right">${mailButton(item.url, '원문 링크 ↗')}${comparison}</div>`;
+  const toggle = `<span class="mail-reason-toggle" style="${MAIL_BUTTON_STYLE}">제개정 이유 <span class="mail-arrow-down">▼</span><span class="mail-arrow-up" style="display:none">▲</span></span>`;
+  return `<details style="margin:0"><summary class="mail-reason" style="list-style:none;display:block;text-align:right">${mailButton(item.url, '원문 링크 ↗')}${toggle}${comparison}</summary><div style="margin-top:10px;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;text-align:left;font-size:13px;line-height:1.7;color:#3a3f47"><div style="font-weight:700;color:#003874;margin-bottom:4px">제개정 이유</div>${escapeMailHtml(reason).replace(/\r?\n/g, '<br>')}</div></details>`;
+}
+
+function mailItemCard(item) {
+  const notice = /예고/.test(item.status);
+  const dates = [item.changedAt && `${notice ? '예고' : '공포·발령'} ${item.changedAt}`, item.noticeEndAt && `예고종료 ${item.noticeEndAt}`, item.effectiveAt && `시행 ${item.effectiveAt}`].filter(Boolean).join(' · ');
+  const meta = [item.agency, item.kind, dates, item.noticeNumber, item.department].filter(Boolean).map(escapeMailHtml).join(' · ');
+  const badge = `<span style="display:inline-block;border-radius:999px;padding:3px 9px;font-size:12px;font-weight:700;margin-right:6px;background:${notice ? '#e5f1ff' : '#e5f8ee'};color:${notice ? '#007aff' : '#087347'}">${escapeMailHtml(item.status)}</span>`;
+  const keywords = (item.keywords || []).slice(0, 3).map((keyword) => `<span style="display:inline-block;background:#eef4ff;color:#003874;border-radius:999px;padding:4px 8px;margin:0 0 4px 4px;font-size:12px;font-weight:600;white-space:nowrap">${escapeMailHtml(keyword)}</span>`).join('');
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:separate;background:#ffffff;border:1px solid #e2e8f0;border-radius:9px;margin:0 0 10px"><tr><td style="padding:16px 18px;vertical-align:top"><div style="line-height:1.7">${badge}<span style="color:#7b8491;font-size:12px">${meta}</span></div><div style="margin:6px 0 0;font-size:16px;font-weight:700;color:#1a1c20;line-height:1.45"><a href="${escapeMailHtml(item.url)}" target="_blank" style="color:#1a1c20;text-decoration:none">${escapeMailHtml(item.title)}</a></div><div style="margin-top:8px">${keywords ? `<div style="text-align:right">${keywords}</div>` : ''}${mailActionRow(item)}</div></td></tr></table>`;
+}
+
 function buildMailContent(items, from, to, introText = '기후에너지환경부 소관 최근 7일 법령·고시 변경사항을 구분하여 주성철 과장이 발송하였습니다.\n(스팸메일 아님)') {
   const groups = [
     ['legislationNotice', '변경 법령 · 입법예고'],
@@ -1129,14 +1177,25 @@ function buildMailContent(items, from, to, introText = '기후에너지환경부
     ['administrativeNotice', '변경 행정규칙 · 행정예고'],
     ['revisedNotice', '변경 행정규칙 · 개정 행정규칙']
   ];
-  const sections = groups.map(([key, label]) => {
-    const selected = items.filter((item) => item.group === key);
-    const rows = selected.length ? selected.map((item) => { const keywords = (item.keywords || []).slice(0, 3).map((keyword) => `<span style="display:inline-block;background:#eef4ff;color:#003874;border-radius:999px;padding:3px 8px;margin:4px 4px 0 0;font-size:12px;font-weight:600">${escapeMailHtml(keyword)}</span>`).join(''); const comparison = ['revisedLaw', 'revisedNotice'].includes(item.group) && item.comparisonUrl ? ` <a href="${escapeMailHtml(item.comparisonUrl)}" style="color:#003874">신구법 비교 링크 ↗</a>` : ''; return `<li style="margin:0 0 16px"><a href="${escapeMailHtml(item.url)}" style="color:#003874;font-weight:700;text-decoration:none">${escapeMailHtml(item.title)}</a><br><span style="color:#626873;font-size:13px">${escapeMailHtml(item.status)} · ${escapeMailHtml(item.changedAt)}${item.noticeEndAt ? ` · 예고종료 ${escapeMailHtml(item.noticeEndAt)}` : ''}${item.effectiveAt ? ` · 시행 ${escapeMailHtml(item.effectiveAt)}` : ''}</span>${keywords ? `<br>${keywords}` : ''}<br><a href="${escapeMailHtml(item.url)}" style="color:#003874;font-size:13px">원문 링크 ↗</a>${comparison}</li>`; }).join('') : '<li style="color:#737782">해당 기간 변경사항이 없습니다.</li>';
-    return `<section style="margin:28px 0"><h2 style="font-size:18px;color:#1a1c20;border-bottom:1px solid #e2e8f0;padding-bottom:8px">${label} <span style="color:#626873;font-size:13px">${selected.length}건</span></h2><ul style="padding-left:20px">${rows}</ul></section>`;
+  // 웹 화면처럼 "변경 법령 / 변경 행정규칙" 큰 제목 아래에 세부 구분을 묶는다.
+  const sectionGroups = [
+    ['⚖', '변경 법령', [['legislationNotice', '입법예고'], ['revisedLaw', '개정법령']]],
+    ['▤', '변경 행정규칙', [['administrativeNotice', '행정예고'], ['revisedNotice', '개정 행정규칙']]]
+  ];
+  const countLabel = (count) => `<span style="color:#7b8491;font-size:13px;font-weight:400">${count}건</span>`;
+  const sections = sectionGroups.map(([icon, title, subGroups]) => {
+    const total = items.filter((item) => subGroups.some(([key]) => key === item.group)).length;
+    const subs = subGroups.map(([key, label]) => {
+      const selected = items.filter((item) => item.group === key);
+      const cards = selected.length ? selected.map(mailItemCard).join('') : '<div style="color:#737782;font-size:13px;padding:4px 0 12px">해당 기간 변경사항이 없습니다.</div>';
+      return `<div style="margin:18px 0 8px;font-size:16px;font-weight:700;color:#1a1c20">${label} ${countLabel(selected.length)}</div>${cards}`;
+    }).join('');
+    return `<div style="margin:30px 0 0"><div style="font-size:21px;font-weight:700;color:#1a1c20;padding-bottom:8px;border-bottom:1px solid #e2e8f0">${icon}&nbsp; ${title} ${countLabel(total)}</div>${subs}</div>`;
   }).join('');
   const subject = `[환경법규 알림] ${from}~${to} 법령·행정규칙 변경사항 ${items.length}건`;
   const safeIntroText = String(introText || '').trim() || '기후에너지환경부 소관 최근 7일 법령·고시 변경사항을 구분하여 주성철 과장이 발송하였습니다.\n(스팸메일 아님)';
-  const html = `<!doctype html><html lang="ko"><body style="margin:0;background:#f8fafc;font-family:Arial,'Noto Sans KR',sans-serif;color:#1a1c20"><div style="max-width:720px;margin:0 auto;padding:32px 20px"><div style="background:#003874;color:white;padding:24px;border-radius:10px 10px 0 0"><h1 style="margin:0;font-size:24px">${escapeMailHtml(MAIL_FROM_NAME)}</h1><p style="margin:8px 0 0;color:#d6e3ff">기후에너지환경부 소관 최근 7일 변경사항</p></div><main style="background:white;border:1px solid #e2e8f0;border-top:0;padding:24px;border-radius:0 0 10px 10px"><p>${escapeMailHtml(safeIntroText).replace(/\r?\n/g, '<br>')}</p><p><strong>조회기간</strong> ${from} ~ ${to}<br><strong>전체</strong> ${items.length}건</p>${sections}<p style="margin-top:32px;color:#737782;font-size:12px">본 메일은 국가법령정보와 기후에너지환경부 공식 예고 목록을 기준으로 생성되었습니다. 정확한 내용은 각 원문 링크에서 확인하세요.</p></main></div></body></html>`;
+  const summaryCell = (label, value) => `<td style="padding:12px 14px;background:#f1f5fb;border-radius:8px"><div style="color:#626873;font-size:12px">${label}</div><div style="margin-top:2px;font-size:15px;font-weight:700;color:#003874">${value}</div></td>`;
+  const html = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${MAIL_HEAD_STYLE}</head><body style="margin:0;padding:0;background:#f3f5f9"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f3f5f9"><tr><td align="center" style="padding:28px 12px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:760px;font-family:${MAIL_FONT};color:#1a1c20"><tr><td style="background:#003874;color:#ffffff;padding:24px 26px;border-radius:12px 12px 0 0"><div style="font-size:24px;font-weight:700;color:#ffffff">${escapeMailHtml(MAIL_FROM_NAME)}</div><div style="margin-top:8px;font-size:14px;color:#d6e3ff">기후에너지환경부 소관 최근 7일 변경사항</div></td></tr><tr><td style="background:#f8fafc;border:1px solid #e2e8f0;border-top:0;padding:24px 22px;border-radius:0 0 12px 12px"><div style="font-size:14px;line-height:1.7;color:#1a1c20">${escapeMailHtml(safeIntroText).replace(/\r?\n/g, '<br>')}</div><table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:16px;border-collapse:separate;border-spacing:0"><tr>${summaryCell('조회기간', `${escapeMailHtml(from)} ~ ${escapeMailHtml(to)}`)}<td style="width:8px"></td>${summaryCell('전체', `${items.length}건`)}</tr></table>${sections}<div style="margin-top:32px;color:#737782;font-size:12px;line-height:1.6">본 메일은 국가법령정보와 기후에너지환경부 공식 예고 목록을 기준으로 생성되었습니다. 정확한 내용은 각 원문 링크에서 확인하세요.</div></td></tr></table></td></tr></table></body></html>`;
   const text = `${MAIL_FROM_NAME}\n${safeIntroText}\n조회기간: ${from} ~ ${to}\n전체 ${items.length}건\n\n${groups.map(([key, label]) => `${label}\n${items.filter((item) => item.group === key).map((item) => `- ${item.title} (${item.status}, ${item.changedAt})${item.keywords?.length ? `\n  키워드: ${item.keywords.slice(0, 3).join(', ')}` : ''}\n  원문 링크: ${item.url}${['revisedLaw', 'revisedNotice'].includes(item.group) && item.comparisonUrl ? `\n  신구법 비교 링크: ${item.comparisonUrl}` : ''}`).join('\n') || '- 해당 기간 변경사항 없음'}`).join('\n\n')}`;
   return { subject, html, text };
 }
